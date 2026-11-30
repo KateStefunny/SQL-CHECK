@@ -1823,6 +1823,19 @@ document.getElementById("btn-settings").onclick = openSettingsModal;
 
 (async function init() {
   updateNavHighlight();
-  await refreshSettings();
-  await loadAndRenderCurrentTab();
+  try {
+    await refreshSettings();
+    await loadAndRenderCurrentTab();
+  } catch (err) {
+    const main = document.getElementById("app-root");
+    if (main) {
+      main.innerHTML = `
+        <div class="bg-red-50 border border-red-200 rounded-2xl p-5 text-center space-y-2">
+          <div class="text-sm font-bold text-red-800">Could not reach SQLCheck API</div>
+          <div class="text-xs text-red-700">${esc(err.message || "Network or server error")}</div>
+          <button onclick="location.reload()" class="mt-2 px-4 py-2 text-xs font-bold bg-[#1E3A8A] text-white rounded-xl">Retry</button>
+        </div>`;
+    }
+    toast(err.message || "Failed to connect to API", "error");
+  }
 })();
