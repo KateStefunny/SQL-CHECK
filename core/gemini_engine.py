@@ -112,19 +112,26 @@ class GeminiEngine:
         prompt: str,
         media_parts: list[tuple[str, bytes]] | None = None,
         fast: bool = True,
+        prefer_non_lite: bool = False,
     ) -> dict[str, Any]:
         if not self.is_configured:
             raise RuntimeError("Gemini API key is not configured.")
 
         from google.genai import types
 
-        client = self._make_client(timeout_ms=25000)
+        client = self._make_client(timeout_ms=32000)
         contents: list[Any] = [prompt]
         for mime_type, data in media_parts or []:
             contents.append(types.Part.from_bytes(data=data, mime_type=mime_type))
 
+        models = self._candidate_models()
+        if prefer_non_lite:
+            non_lite = [m for m in models if "lite" not in m.lower()]
+            lite = [m for m in models if "lite" in m.lower()]
+            models = non_lite + lite
+
         last_err: Exception | None = None
-        for mdl in self._candidate_models():
+        for mdl in models:
             tc = self._thinking_config_for(mdl, fast=fast)
             cfg_kwargs: dict[str, Any] = {
                 "response_mime_type": "application/json",
@@ -285,23 +292,28 @@ Return strictly valid JSON:
         forced_set: str | None = None,
         include_grading: bool = True,
         ignore_table_names: bool = True,
+        fast: bool = True,
     ) -> dict[str, Any]:
         def _compact_q(q: Question) -> dict[str, Any]:
             d: dict[str, Any] = {
-                "q": q.question_number,
-                "pts": q.points,
+                "question_number": q.question_number,
+                "points": q.points,
             }
+            if q.prompt_text.strip():
+                d["prompt"] = q.prompt_text.strip()[:180]
             if q.answer_sql.strip():
                 d["key"] = q.answer_sql.strip()
-            else:
-                d["prompt"] = q.prompt_text[:140]
             return d
 
+        first_q = questions[0].question_number if questions else "1"
         if sets_questions and len(sets_questions) > 1 and not forced_set:
             sets_info = {
                 s_lbl: [_compact_q(q) for q in q_list]
                 for s_lbl, q_list in sorted(sets_questions.items())
             }
+            first_set = sorted(sets_questions.keys())[0]
+            if sets_questions[first_set]:
+                first_q = sets_questions[first_set][0].question_number
             set_block = (
                 f"MULTI-SET EXAM ({', '.join(f'Set {s}' for s in sorted(sets_questions.keys()))}):\n"
                 "Identify which set the student answered (check booklet header AND compare SQL literals/tables/functions against each set's keys).\n"
@@ -316,7 +328,7 @@ Return strictly valid JSON:
 
         grade_rules = ""
         answer_schema = (
-            '{"question_number":"DQL-1","extracted_sql":"exact handwritten SQL","source_pages":"Page 1"}'
+            f'{{"question_number":"{first_q}","extracted_sql":"exact handwritten SQL","source_pages":"Page 1"}}'
         )
         if include_grading:
             tbl_rule = (
@@ -325,30 +337,84 @@ Return strictly valid JSON:
                 else "- Check table names against the answer key and deduct partial credit if the wrong table is queried.\n"
             )
             grade_rules = (
-                "\nGRADING RULES (score each answered item fairly against its `key` and `pts`):\n"
+                "\nGRADING RULES (score each answered item fairly against its `prompt`, `key`, and `points`):\n"
                 "- Full points if semantically equivalent MySQL (ignore whitespace, case, valid alias/semicolon differences).\n"
                 f"{tbl_rule}"
-                "- Partial credit if command/columns/clauses are partly right; deduct for missing FROM/WHERE, wrong formula/function, wrong filter/values, invalid ORDER BY ... AND ..., or quoted column names.\n"
+                "- 2 VALUES / MULTI-ROW INSERT RULE: For INSERT questions, ALWAYS accept 2 VALUES (either multi-row `INSERT INTO tbl (...) VALUES (...), (...);` OR two separate `INSERT INTO tbl (...) VALUES (...);` statements) and award FULL points as long as the MySQL INSERT syntax is valid (proper INTO/VALUES keywords, balanced quotes/parens, commas between tuples, matching column/value count), even if the student used different sample data values than the key.\n"
+                "- Partial credit if command/columns/clauses are partly right; deduct for missing FROM/WHERE, wrong formula/function, wrong filter/values (when explicitly specified), invalid ORDER BY ... AND ..., or quoted column names.\n"
                 "- Give concise 1-sentence `feedback` explaining any real logic or syntax deductions."
             )
             answer_schema = (
-                '{"question_number":"DQL-1","extracted_sql":"exact handwritten SQL","source_pages":"Page 1",'
-                '"score":2.0,"status":"exact|verified|partial|incorrect","syntax_valid":true,"feedback":"1-sentence feedback"}'
+                f'{{"question_number":"{first_q}","extracted_sql":"exact handwritten SQL","source_pages":"Page 1",'
+                '"score":5.0,"status":"exact|verified|partial|incorrect","syntax_valid":true,"feedback":"1-sentence feedback"}'
             )
 
-        prompt = f"""Fast OCR & MySQL exam booklet checker. Attached: {len(page_media)} page(s) in order (Page 1..{len(page_media)}) of ONE student's handwritten exam booklet ({exam_title}).
+        prompt = f"""Thorough OCR & MySQL exam booklet checker. Attached: {len(page_media)} page(s) in order (Page 1..{len(page_media)}) of ONE student's handwritten exam booklet ({exam_title}).
 
 {set_block}
 
 RULES:
-1. Read handwritten MySQL verbatim — preserve ALL real student SQL mistakes (wrong formula, missing FROM, `DESC AND`, quoted column names, typos). Never fix student SQL errors.
-2. Map section headings (e.g., DQL 1,2,3 / DML 1,2) to the exact `q` IDs above (e.g., "DQL-1", "DQL-2").
-3. Stitch any query continuing across page breaks (`source_pages`: "Pages 1-2"). Ignore crossed-out drafts.
-4. ONLY include questions that have a written answer in `answers` (omit blank/unanswered questions completely for speed!).{grade_rules}
+1. Carefully inspect EVERY attached page top-to-bottom (even if handwriting is faint, slanted, sideways, or spans multiple lines). NEVER return an empty `answers` list if ANY handwritten SQL is visible on any page!
+2. Read handwritten MySQL verbatim — preserve ALL real student SQL mistakes (wrong formula, missing FROM, `DESC AND`, quoted column names, typos). Never fix student SQL errors. If a student wrote 2 VALUES tuples or 2 INSERT statements for one item, include ALL of them in `extracted_sql`.
+3. IMPORTANT: Set `question_number` to the EXACT `question_number` string from the list above (e.g., "{first_q}") — do NOT add extra "Q" or "." prefixes unless they appear in the list! Map section headings (DQL 1,2 / DML 1,2) to the matching `question_number`.
+4. Stitch any query continuing across page breaks (`source_pages`: "Pages 1-2"). Ignore crossed-out drafts.
+5. Include EVERY question that has ANY handwritten SQL on the pages; omit only genuinely blank items.{grade_rules}
 
-Return compact JSON only:
+Return strictly valid JSON only:
 {{"student_name":"","student_id":"","detected_set":"{forced_set or (available_sets[0] if available_sets else 'A')}","set_detection_reason":"brief reason","answers":[{answer_schema}]}}"""
-        return self._generate_json(prompt, media_parts=page_media, fast=True)
+        return self._generate_json(prompt, media_parts=page_media, fast=fast, prefer_non_lite=not fast)
+
+    # ------------------------------------------------------------------
+    # 3b. Single-Item Close-Up Camera OCR & Grading
+    # ------------------------------------------------------------------
+    def scan_single_item(
+        self,
+        page_media: list[tuple[str, bytes]],
+        question: Question,
+        exam_title: str,
+        schema_description: str,
+        include_grading: bool = True,
+        ignore_table_names: bool = True,
+        fast: bool = True,
+    ) -> dict[str, Any]:
+        tbl_rule = (
+            "- IGNORE TABLE NAME DIFFERENCES (e.g. `tblemployees` vs `employees` or any table name): award FULL points as long as logic and syntax match.\n"
+            if ignore_table_names
+            else "- Check that the table name matches the answer key.\n"
+        )
+        grade_block = ""
+        out_schema = '{"extracted_sql":"exact handwritten MySQL","legibility_note":""}'
+        if include_grading:
+            grade_block = (
+                "\nGRADING RULES:\n"
+                f"- Max points: {question.points}\n"
+                "- Award FULL points for semantically equivalent valid MySQL.\n"
+                f"{tbl_rule}"
+                "- 2 VALUES / MULTI-ROW INSERT RULE: For INSERT questions, ALWAYS accept 2 VALUES (multi-row `VALUES (...), (...)` OR two separate `INSERT INTO ... VALUES (...);` statements) with FULL points as long as the MySQL syntax is valid, even if sample data values differ from the key.\n"
+                "- Give concise 1-sentence feedback."
+            )
+            out_schema = (
+                '{"extracted_sql":"exact handwritten MySQL","legibility_note":"",'
+                f'"score":{question.points},"status":"exact|verified|partial|incorrect","syntax_valid":true,"feedback":"1-sentence feedback"}}'
+            )
+
+        prompt = f"""Focused single-question handwritten MySQL OCR & grader for exam: {exam_title}.
+Database Schema: {schema_description or "(See answer key)"}
+
+TARGET QUESTION ONLY:
+- Question Number: {question.question_number}
+- Prompt: {question.prompt_text}
+- Expected Answer Key: {question.answer_sql or "(None — check MySQL syntax and logic against prompt)"}
+- Max Points: {question.points}
+
+INSTRUCTIONS:
+1. Extract ONLY the student's handwritten MySQL answer for Question {question.question_number} (or the main handwritten MySQL statement shown in this close-up photo if no number is visible).
+2. Transcribe verbatim — do NOT fix real SQL mistakes. If the student wrote multi-row `VALUES (...), (...)` or 2 separate `INSERT` statements for this item, transcribe ALL of it into `extracted_sql`.
+3. Read faint, tilted, or multi-line handwriting carefully. Ignore crossed-out drafts.{grade_block}
+
+Return strictly valid JSON only:
+{out_schema}"""
+        return self._generate_json(prompt, media_parts=page_media, fast=fast, prefer_non_lite=not fast)
 
     # ------------------------------------------------------------------
     # 4. Semantic MySQL Partial-Credit Grading
@@ -371,7 +437,8 @@ Database Schema:
 
 Grading Guidelines:
 - Award FULL points if the student's MySQL query is semantically equivalent to the answer key (even with different valid aliases, `INNER JOIN` vs `JOIN`, `!=` vs `<>`, whitespace/casing differences, or minor harmless semicolon omission unless DDL/syntax is broken).
-{tbl_guideline}- Award FAIR PARTIAL CREDIT proportional to the max points when the student gets the SQL command, columns, or partial clauses right but misses a condition, join, sorting, or has a minor syntax error.
+{tbl_guideline}- 2 VALUES / MULTI-ROW INSERT RULE: For INSERT questions, ALWAYS accept 2 VALUES (either multi-row `INSERT INTO tbl (...) VALUES (...), (...);` OR two separate `INSERT INTO tbl (...) VALUES (...);` statements) and award FULL points as long as the MySQL INSERT syntax is valid (proper INTO/VALUES keywords, balanced quotes/parens, commas between tuples, matching column/value count), even if the student used different sample data values than the answer key.
+- Award FAIR PARTIAL CREDIT proportional to the max points when the student gets the SQL command, columns, or partial clauses right but misses a condition, join, sorting, or has a minor syntax error.
 - Award 0 points if blank or completely wrong SQL command/logic.
 - Be slightly tolerant of obvious handwriting OCR artifacts (e.g. `O` vs `0` inside numbers, slight spacing in identifiers) while still grading actual MySQL errors accurately.
 - Provide concise, constructive 1-2 sentence feedback explaining what was right and what was deducted.

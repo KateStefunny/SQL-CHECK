@@ -880,16 +880,37 @@ class Database:
         status: str,
         passing_threshold: float,
         manual_override: bool = True,
+        syntax_valid: bool | None = None,
+        execution_match: bool | None = None,
+        update_exec_match: bool = False,
+        source_pages: str | None = None,
     ) -> Submission | None:
         with self._session() as s:
-            s.execute(
-                """
-                UPDATE student_answers
-                SET score = ?, extracted_sql = ?, feedback = ?, status = ?, manual_override = ?
-                WHERE id = ?
-                """,
-                (round(float(score), 2), extracted_sql, feedback, status, 1 if manual_override else 0, answer_id),
-            )
+            sets = [
+                "score = ?",
+                "extracted_sql = ?",
+                "feedback = ?",
+                "status = ?",
+                "manual_override = ?",
+            ]
+            params: list[Any] = [
+                round(float(score), 2),
+                extracted_sql,
+                feedback,
+                status,
+                1 if manual_override else 0,
+            ]
+            if syntax_valid is not None:
+                sets.append("syntax_valid = ?")
+                params.append(1 if syntax_valid else 0)
+            if update_exec_match:
+                sets.append("execution_match = ?")
+                params.append(None if execution_match is None else (1 if execution_match else 0))
+            if source_pages is not None:
+                sets.append("source_pages = ?")
+                params.append(source_pages)
+            params.append(answer_id)
+            s.execute(f"UPDATE student_answers SET {', '.join(sets)} WHERE id = ?", params)
             totals = s.fetchone(
                 """
                 SELECT

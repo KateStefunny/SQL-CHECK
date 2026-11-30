@@ -407,6 +407,232 @@ _SQL_KEYWORDS = {
 }
 
 
+def _split_top_level_csv(text: str) -> tuple[bool, list[str]]:
+    """Split a comma-separated list respecting quotes and nested parentheses.
+
+    Returns (ok, items). ok=False if quotes/parens are unbalanced or an item is empty.
+    """
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                buf.append(text[i])
+            elif ch == in_quote:
+                # SQL doubled quote escape (e.g., '')
+                if i + 1 < n and text[i + 1] == in_quote:
+                    i += 1
+                    buf.append(text[i])
+                else:
+                    in_quote = None
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False, []
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                piece = "".join(buf).strip()
+                if not piece:
+                    return False, []
+                items.append(piece)
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+
+    if in_quote is not None or depth != 0:
+        return False, []
+    last = "".join(buf).strip()
+    if not last:
+        return False, []
+    items.append(last)
+    return True, items
+
+
+def _parse_values_tuples(values_body: str) -> tuple[bool, list[list[str]], str]:
+    """Parse one or more VALUES tuples: (...), (...), ... verifying commas, parens, and quotes."""
+    body = re.sub(r"\bON\s+DUPLICATE\s+KEY\s+UPDATE\b.*$", "", values_body, flags=re.I | re.S).strip()
+    body = body.rstrip(";").strip()
+    if not body:
+        return False, [], "INSERT VALUES clause is empty."
+
+    tuples: list[list[str]] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        while i < n and body[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if body[i] != "(":
+            return False, [], "Expected '(' to start a VALUES tuple."
+
+        # Find matching ')'
+        start = i + 1
+        depth = 1
+        in_quote: str | None = None
+        i += 1
+        while i < n and depth > 0:
+            ch = body[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 1
+                elif ch == in_quote:
+                    if i + 1 < n and body[i + 1] == in_quote:
+                        i += 1
+                    else:
+                        in_quote = None
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+
+        if in_quote is not None or depth != 0:
+            return False, [], "Unbalanced parentheses or unclosed quote inside VALUES tuple."
+
+        inner = body[start : i - 1].strip()
+        ok_items, vals = _split_top_level_csv(inner)
+        if not ok_items or not vals:
+            return False, [], f"Invalid or empty value list in VALUES row {len(tuples) + 1}."
+        tuples.append(vals)
+
+        while i < n and body[i].isspace():
+            i += 1
+        if i < n:
+            if body[i] != ",":
+                return False, [], "Missing comma (,) between VALUES tuples."
+            i += 1
+            while i < n and body[i].isspace():
+                i += 1
+            if i >= n:
+                return False, [], "Trailing comma after the last VALUES tuple."
+
+    if not tuples:
+        return False, [], "No value tuples found after VALUES."
+    return True, tuples, ""
+
+
+def validate_mysql_insert(sql: str) -> tuple[bool, int, list[str], int | None]:
+    """Validate single-row, multi-row (VALUES (...), (...)), and multi-statement MySQL INSERT syntax.
+
+    Returns (is_valid, total_rows_inserted, errors, value_arity).
+    """
+    raw = (sql or "").strip()
+    if not raw:
+        return False, 0, ["Empty INSERT statement."], None
+
+    stmts = [s.strip() for s in sqlparse.split(raw) if s and s.strip() and s.strip() != ";"]
+    if not stmts:
+        return False, 0, ["Empty INSERT statement."], None
+
+    total_rows = 0
+    errors: list[str] = []
+    common_arity: int | None = None
+
+    for idx, stmt in enumerate(stmts, start=1):
+        clean_stmt = sqlparse.format(stmt, strip_comments=True).strip().rstrip(";").strip()
+        if not clean_stmt:
+            continue
+
+        # Must start with INSERT [LOW_PRIORITY|DELAYED|HIGH_PRIORITY] [IGNORE] INTO <table>
+        m = re.match(
+            r"^INSERT\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY)\s+)?(?:IGNORE\s+)?INTO\s+"
+            r"`?([a-zA-Z_]\w*)`?\s*(.*)$",
+            clean_stmt,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not m:
+            if re.match(r"^INSERT\b", clean_stmt, flags=re.IGNORECASE):
+                errors.append(f"Statement {idx}: INSERT is missing INTO or table name.")
+            else:
+                errors.append(f"Statement {idx}: Expected INSERT INTO statement.")
+            continue
+
+        rest = m.group(2).strip()
+        col_count: int | None = None
+
+        # Optional explicit column list: (col1, col2, ...)
+        if rest.startswith("("):
+            depth = 0
+            close_pos = -1
+            for ci, ch in enumerate(rest):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_pos = ci
+                        break
+            if close_pos == -1:
+                errors.append(f"Statement {idx}: Unclosed column list parenthesis.")
+                continue
+            col_body = rest[1:close_pos].strip()
+            ok_cols, cols = _split_top_level_csv(col_body)
+            if not ok_cols or not cols:
+                errors.append(f"Statement {idx}: Invalid column list in INSERT.")
+                continue
+            col_count = len(cols)
+            rest = rest[close_pos + 1 :].strip()
+
+        # INSERT ... SELECT ...
+        if re.match(r"^SELECT\b", rest, flags=re.IGNORECASE):
+            total_rows += 1
+            continue
+
+        vm = re.match(r"^VALUES?\s*(.*)$", rest, flags=re.IGNORECASE | re.DOTALL)
+        if not vm:
+            errors.append(f"Statement {idx}: INSERT is missing VALUES clause.")
+            continue
+
+        values_body = vm.group(1).strip()
+        # Catch invalid repeated VALUES keyword inside one INSERT (missing semicolon / second INSERT INTO)
+        no_str_body = re.sub(r"'[^']*'|\"[^\"]*\"", "''", values_body)
+        if re.search(r"\bVALUES?\b", no_str_body, flags=re.IGNORECASE):
+            errors.append(
+                f"Statement {idx}: Unexpected repeated VALUES keyword — separate tuples with a comma (,) or use a second INSERT INTO statement."
+            )
+            continue
+
+        ok_tup, tuples, tup_err = _parse_values_tuples(values_body)
+        if not ok_tup:
+            errors.append(f"Statement {idx}: {tup_err}")
+            continue
+
+        for r_idx, row_vals in enumerate(tuples, start=1):
+            if col_count is not None and len(row_vals) != col_count:
+                errors.append(
+                    f"Statement {idx}, row {r_idx}: Column count ({col_count}) does not match value count ({len(row_vals)})."
+                )
+            elif common_arity is not None and len(row_vals) != common_arity:
+                errors.append(
+                    f"Statement {idx}, row {r_idx}: Value count ({len(row_vals)}) does not match earlier row ({common_arity})."
+                )
+            else:
+                common_arity = len(row_vals)
+
+        total_rows += len(tuples)
+
+    return (len(errors) == 0 and total_rows > 0), total_rows, errors, common_arity
+
+
 def analyze_mysql_statement(sql: str) -> SqlAnalysis:
     """Inspect a MySQL statement for syntax issues, command type, tables, clauses, and tokens."""
     res = SqlAnalysis()
@@ -461,12 +687,13 @@ def analyze_mysql_statement(sql: str) -> SqlAnalysis:
     if res.command == "UPDATE" and "SET" not in res.clauses:
         res.syntax_valid = False
         res.syntax_errors.append("UPDATE statement is missing a SET clause.")
-    if res.command == "INSERT" and "INTO" not in res.clauses:
-        res.syntax_valid = False
-        res.syntax_errors.append("INSERT statement is missing INTO.")
-    if res.command == "INSERT" and "VALUES" not in res.clauses and "SELECT" not in res.clauses:
-        res.syntax_valid = False
-        res.syntax_errors.append("INSERT statement is missing VALUES or SELECT.")
+    if res.command == "INSERT":
+        ins_ok, _, ins_errs, _ = validate_mysql_insert(raw)
+        if not ins_ok:
+            res.syntax_valid = False
+            for err in ins_errs:
+                if err not in res.syntax_errors:
+                    res.syntax_errors.append(err)
     if res.command == "DELETE" and "FROM" not in res.clauses:
         res.syntax_valid = False
         res.syntax_errors.append("DELETE statement is missing FROM clause.")
@@ -596,12 +823,12 @@ def execute_and_compare_sqlite(
         _remap_student_tables_to_key(student_sql, key_sql) if ignore_table_names else student_sql
     )
 
-    def _run_one(query: str) -> tuple[bool, Any, str]:
+    def _run_one(query: str, include_seed: bool = True) -> tuple[bool, Any, str]:
         conn = sqlite3.connect(":memory:")
         try:
             if schema_sql.strip():
                 conn.executescript(_mysql_to_sqlite_ddl(schema_sql))
-            if seed_sql.strip():
+            if include_seed and seed_sql.strip():
                 conn.executescript(_mysql_to_sqlite_ddl(seed_sql))
             q_sqlite = _mysql_to_sqlite_ddl(query.strip())
             q_upper = q_sqlite.lstrip().upper()
@@ -617,11 +844,21 @@ def execute_and_compare_sqlite(
         finally:
             conn.close()
 
-    key_ok, key_res, key_err = _run_one(key_sql)
+    key_is_insert = key_sql.lstrip().upper().startswith("INSERT")
+    stu_is_insert = effective_student_sql.lstrip().upper().startswith("INSERT")
+
+    key_ok, key_res, key_err = _run_one(key_sql, include_seed=True)
+    if not key_ok and key_is_insert and "unique constraint" in key_err.lower():
+        key_ok, key_res, key_err = _run_one(key_sql, include_seed=False)
     if not key_ok:
         return None, f"Sandbox skipped (key DDL/dialect: {key_err})"
 
-    stu_ok, stu_res, stu_err = _run_one(effective_student_sql)
+    stu_ok, stu_res, stu_err = _run_one(effective_student_sql, include_seed=True)
+    seed_pk_retry = False
+    if not stu_ok and stu_is_insert and "unique constraint" in stu_err.lower():
+        # Retry against empty schema table so synthetic seed IDs (1,2,3) don't falsely reject valid student INSERTs
+        stu_ok, stu_res, stu_err = _run_one(effective_student_sql, include_seed=False)
+        seed_pk_retry = stu_ok
     if not stu_ok:
         return False, f"SQLite sandbox execution error: {stu_err}"
 
@@ -640,9 +877,15 @@ def execute_and_compare_sqlite(
             return True, f"Sandbox verified: exact output match ({len(stu_val)} rows)."
         return False, f"Output mismatch: expected {len(key_val)} row(s), got {len(stu_val)} row(s)."
     else:
-        matched = key_val == stu_val
+        matched = (not seed_pk_retry) and (key_val == stu_val)
         if matched:
             return True, "Sandbox verified: resulting database state matches answer key."
+        if key_is_insert and stu_is_insert:
+            ins_ok, ins_rows, _, _ = validate_mysql_insert(student_sql)
+            if ins_ok and ins_rows >= 2:
+                return True, f"Sandbox verified: valid INSERT syntax executed cleanly ({ins_rows} VALUES rows)."
+            if ins_ok:
+                return None, f"Sandbox syntax verified: INSERT executed cleanly ({ins_rows} row inserted)."
         return False, "Resulting database state does not match answer key."
 
 
@@ -827,6 +1070,36 @@ def grade_question_structural(
                     "syntax_valid": True,
                     "feedback": "Logic and MySQL syntax match the answer key (table name difference ignored).",
                 }
+
+    # Accept valid 2-VALUES INSERT (either multi-row VALUES (...), (...) or 2 separate INSERT ... VALUES statements)
+    if stu_an.command == "INSERT" and stu_an.syntax_valid:
+        stu_ins_ok, stu_ins_rows, _, stu_arity = validate_mysql_insert(stu_raw)
+        if stu_ins_ok and stu_ins_rows >= 2:
+            for cand in key_candidates:
+                key_an = analyze_mysql_statement(cand)
+                if key_an.command != "INSERT":
+                    continue
+                table_ok = (ignore_table_names and bool(stu_an.tables)) or (
+                    bool(stu_an.tables) and stu_an.tables == key_an.tables
+                )
+                if not table_ok:
+                    continue
+                _, _, _, key_arity = validate_mysql_insert(cand)
+                # Ensure value count matches expected column count when both are known (unless student explicitly listed matching cols)
+                has_explicit_cols = bool(re.match(r"^INSERT\s+(?:IGNORE\s+)?INTO\s+`?\w+`?\s*\(", stu_raw.strip(), re.I))
+                arity_ok = (
+                    key_arity is None
+                    or stu_arity is None
+                    or stu_arity == key_arity
+                    or has_explicit_cols
+                )
+                if arity_ok:
+                    return {
+                        "score": max_pts,
+                        "status": "exact",
+                        "syntax_valid": True,
+                        "feedback": f"Valid MySQL INSERT syntax with {stu_ins_rows} VALUES rows accepted.",
+                    }
 
     best_ratio = -1.0
     best_notes: list[str] = []

@@ -613,6 +613,35 @@ def api_override_answer(submission_id: int, answer_id: int, req: AnswerOverrideR
     return {"submission": api_get_submission(submission_id)["submission"]}
 
 
+@app.post("/api/submissions/{submission_id}/answers/{answer_id}/scan-item")
+async def api_scan_single_answer_item(
+    submission_id: int,
+    answer_id: int,
+    rotation: int = Form(default=0),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    svc = get_service()
+    staged = await _stage_uploads([file], f"item_s{submission_id}_a{answer_id}")
+    if not staged:
+        raise HTTPException(status_code=400, detail="Please capture or select a valid photo.")
+    try:
+        _, extracted_sql, msg = svc.scan_single_answer_item(
+            submission_id=submission_id,
+            answer_id=answer_id,
+            file_path=staged[0],
+            rotation=rotation,
+        )
+        return {
+            "submission": api_get_submission(submission_id)["submission"],
+            "extracted_sql": extracted_sql,
+            "message": msg,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        svc._cleanup_files(staged)
+
+
 @app.patch("/api/submissions/{submission_id}")
 def api_update_submission_student(submission_id: int, req: SubmissionUpdateReq) -> dict[str, Any]:
     svc = get_service()

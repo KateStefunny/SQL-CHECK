@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import shutil
 import statistics
 import uuid
@@ -64,6 +65,122 @@ def _data_url_to_bytes(data_url: str) -> tuple[str, bytes] | None:
         return mime, base64.b64decode(b64)
     except Exception:
         return None
+
+
+def _canon_qnum_key(s: str) -> str:
+    """Normalize a question number label ('Q1', '1.', 'DQL 1', '#1', 'QDQL-1') for resilient matching."""
+    t = (s or "").strip().upper()
+    t = re.sub(r"^(?:QUESTION|ITEM|NO\.?|#)\s*", "", t)
+    t = re.sub(r"^Q(?=[\dA-Z])", "", t)
+    t = re.sub(r"[\s_]+", "-", t)
+    t = t.strip(" .):-#")
+    return t
+
+
+def _resolve_question_number(raw_qnum: str, questions: list[Question], already_used: set[str] | None = None) -> str:
+    """Resolve an OCR/AI-returned question number ('Q1', '1.', 'DQL 1', etc.) to the exact DB question_number."""
+    raw = (raw_qnum or "").strip()
+    if not raw or not questions:
+        return raw
+
+    # 1. Exact match
+    for q in questions:
+        if q.question_number.strip() == raw:
+            return q.question_number
+
+    # 2. Case-insensitive / canonical normalized match (handles 'Q1' -> '1', 'dql 1' -> 'DQL-1', '1.' -> '1')
+    canon_raw = _canon_qnum_key(raw)
+    for q in questions:
+        if _canon_qnum_key(q.question_number) == canon_raw:
+            return q.question_number
+
+    # 3. Numeric suffix fallback (e.g., AI returned 'DQL-1' for an exam numbered '1','2','3' OR '1' for 'DQL-1')
+    num_m = re.search(r"(\d+[A-Z]?)$", canon_raw)
+    if num_m:
+        num_part = num_m.group(1)
+        exact_num_matches = [q.question_number for q in questions if _canon_qnum_key(q.question_number) == num_part]
+        if len(exact_num_matches) == 1:
+            return exact_num_matches[0]
+        suffix_matches = [
+            q.question_number
+            for q in questions
+            if re.search(rf"(?:^|-){re.escape(num_part)}$", _canon_qnum_key(q.question_number))
+        ]
+        if len(suffix_matches) == 1:
+            return suffix_matches[0]
+        if suffix_matches and already_used:
+            unused = [m for m in suffix_matches if m not in already_used]
+            if len(unused) == 1:
+                return unused[0]
+
+    return raw
+
+
+def _collect_gemini_answers(
+    ocr_res: dict[str, Any],
+    questions: list[Question],
+    want_ai_grade: bool,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, Any]]]:
+    """Extract and normalize Gemini Vision answers, tolerating alternate field names and Q-prefixed numbers."""
+    extracted_map: dict[str, dict[str, str]] = {}
+    precomputed_ai_grades: dict[str, dict[str, Any]] = {}
+    used_qnums: set[str] = set()
+
+    for item in ocr_res.get("answers") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_qnum = str(
+            item.get("question_number")
+            or item.get("q")
+            or item.get("number")
+            or item.get("item")
+            or item.get("id")
+            or ""
+        ).strip()
+        sql_txt = str(
+            item.get("extracted_sql")
+            or item.get("sql")
+            or item.get("student_sql")
+            or item.get("answer")
+            or item.get("query")
+            or ""
+        ).strip()
+        if not raw_qnum:
+            continue
+
+        resolved_qnum = _resolve_question_number(raw_qnum, questions, already_used=used_qnums)
+        used_qnums.add(resolved_qnum)
+        src_pages = str(item.get("source_pages") or item.get("pages") or "").strip()
+        leg_note = str(item.get("legibility_note") or "").strip()
+
+        if resolved_qnum in extracted_map and sql_txt:
+            # Merge multiple statements returned for the same question (e.g., 2 separate INSERTs for Q1)
+            prev_sql = extracted_map[resolved_qnum]["extracted_sql"]
+            if prev_sql and sql_txt not in prev_sql:
+                sep = "\n" if prev_sql.rstrip().endswith(";") else ";\n"
+                extracted_map[resolved_qnum]["extracted_sql"] = f"{prev_sql}{sep}{sql_txt}"
+            elif not prev_sql:
+                extracted_map[resolved_qnum]["extracted_sql"] = sql_txt
+            if src_pages and src_pages not in extracted_map[resolved_qnum]["source_pages"]:
+                prev_pg = extracted_map[resolved_qnum]["source_pages"]
+                extracted_map[resolved_qnum]["source_pages"] = f"{prev_pg}, {src_pages}".strip(", ")
+        else:
+            extracted_map[resolved_qnum] = {
+                "extracted_sql": sql_txt,
+                "source_pages": src_pages,
+                "legibility_note": leg_note,
+            }
+
+        if want_ai_grade and item.get("score") is not None:
+            precomputed_ai_grades[resolved_qnum] = {
+                "question_number": resolved_qnum,
+                "score": item.get("score"),
+                "status": item.get("status", "partial"),
+                "syntax_valid": item.get("syntax_valid", True),
+                "feedback": item.get("feedback", ""),
+            }
+
+    return extracted_map, precomputed_ai_grades
 
 
 class ExamService:
@@ -484,11 +601,11 @@ class ExamService:
                 if rot != 0:
                     save_rotated_image(stored_path, rot)
                 img_bytes, mime = preprocess_image_bytes(
-                    stored_path, rotation=0, max_dim=1400, enhance_handwriting=True, jpeg_quality=82
+                    stored_path, rotation=0, max_dim=1600, enhance_handwriting=False, jpeg_quality=86
                 )
                 # Store crisp serverless-safe preview in DB so View Pages & Re-Scan survive cold starts!
                 thumb_bytes, _ = preprocess_image_bytes(
-                    stored_path, rotation=0, max_dim=1100, enhance_handwriting=False, jpeg_quality=72
+                    stored_path, rotation=0, max_dim=1200, enhance_handwriting=False, jpeg_quality=76
                 )
                 thumb_url = _bytes_to_data_url(thumb_bytes, "image/jpeg")
                 media_parts.append((mime, img_bytes))
@@ -551,43 +668,72 @@ class ExamService:
                     forced_set=forced_set,
                     include_grading=want_ai_grade,
                     ignore_table_names=ignore_tbls,
+                    fast=True,
                 )
-                if not detected_name and ocr_res.get("student_name"):
-                    detected_name = str(ocr_res["student_name"]).strip()
-                if not detected_id and ocr_res.get("student_id"):
-                    detected_id = str(ocr_res["student_id"]).strip()
 
-                if auto_detect_mode:
-                    g_set = str(ocr_res.get("detected_set") or "").strip().upper()
-                    if g_set.startswith("SET"):
-                        g_set = g_set.replace("SET", "").strip(" :-")
-                    if g_set in questions_by_set:
-                        resolved_set = g_set
-                        set_auto_detected = True
-                        set_detection_note = str(ocr_res.get("set_detection_reason") or f"Detected Set {g_set} via Gemini Vision").strip()
-                    else:
-                        all_sqls = [str(it.get("extracted_sql") or "") for it in (ocr_res.get("answers") or [])]
-                        resolved_set, set_detection_note = detect_exam_set_by_content(all_sqls, questions_by_set)
-                        set_auto_detected = True
+                def _apply_ocr_res(res_obj: dict[str, Any]) -> tuple[str, bool, str, dict[str, dict[str, str]], dict[str, dict[str, Any]]]:
+                    nonlocal detected_name, detected_id
+                    if not detected_name and res_obj.get("student_name"):
+                        detected_name = str(res_obj["student_name"]).strip()
+                    if not detected_id and res_obj.get("student_id"):
+                        detected_id = str(res_obj["student_id"]).strip()
 
-                for item in ocr_res.get("answers") or []:
-                    qnum = str(item.get("question_number", "")).strip()
-                    extracted_map[qnum] = {
-                        "extracted_sql": str(item.get("extracted_sql") or "").strip(),
-                        "source_pages": str(item.get("source_pages") or "").strip(),
-                        "legibility_note": str(item.get("legibility_note") or "").strip(),
-                    }
-                    if want_ai_grade and item.get("score") is not None:
-                        precomputed_ai_grades[qnum] = {
-                            "question_number": qnum,
-                            "score": item.get("score"),
-                            "status": item.get("status", "partial"),
-                            "syntax_valid": item.get("syntax_valid", True),
-                            "feedback": item.get("feedback", ""),
-                        }
+                    r_set = resolved_set
+                    r_auto = set_auto_detected
+                    r_note = set_detection_note
+                    if auto_detect_mode:
+                        g_set = str(res_obj.get("detected_set") or "").strip().upper()
+                        if g_set.startswith("SET"):
+                            g_set = g_set.replace("SET", "").strip(" :-")
+                        if g_set in questions_by_set:
+                            r_set = g_set
+                            r_auto = True
+                            r_note = str(res_obj.get("set_detection_reason") or f"Detected Set {g_set} via Gemini Vision").strip()
+                        else:
+                            all_sqls = [
+                                str(it.get("extracted_sql") or it.get("sql") or "")
+                                for it in (res_obj.get("answers") or [])
+                                if isinstance(it, dict)
+                            ]
+                            r_set, r_note = detect_exam_set_by_content(all_sqls, questions_by_set)
+                            r_auto = True
+
+                    target_qs = questions_by_set.get(r_set) or questions_by_set[available_sets[0]]
+                    ex_map, pre_ai = _collect_gemini_answers(res_obj, target_qs, want_ai_grade)
+                    return r_set, r_auto, r_note, ex_map, pre_ai
+
+                resolved_set, set_auto_detected, set_detection_note, extracted_map, precomputed_ai_grades = _apply_ocr_res(ocr_res)
+
+                # Automatic Empty-Scan Recovery: if the fast flash-lite pass returned 0 answers,
+                # automatically retry once with a stronger full-thinking Flash Vision pass!
+                has_non_empty = any(bool(v.get("extracted_sql", "").strip()) for v in extracted_map.values())
+                retried_deep = False
+                if not has_non_empty:
+                    try:
+                        retry_res = gemini.scan_multipage_booklet(
+                            page_media=media_parts,
+                            questions=questions_by_set.get(resolved_set) or default_qs,
+                            exam_title=exam.title,
+                            schema_description=exam.schema_description,
+                            available_sets=available_sets,
+                            sets_questions=questions_by_set if auto_detect_mode else None,
+                            forced_set=forced_set,
+                            include_grading=want_ai_grade,
+                            ignore_table_names=ignore_tbls,
+                            fast=False,
+                        )
+                        r_set2, r_auto2, r_note2, ex_map2, pre_ai2 = _apply_ocr_res(retry_res)
+                        if any(bool(v.get("extracted_sql", "").strip()) for v in ex_map2.values()):
+                            resolved_set, set_auto_detected, set_detection_note = r_set2, r_auto2, r_note2
+                            extracted_map, precomputed_ai_grades = ex_map2, pre_ai2
+                            retried_deep = True
+                    except Exception:
+                        pass
+
                 if not extracted_map:
                     extracted_map["__blank__"] = {"extracted_sql": "", "source_pages": "", "legibility_note": ""}
-                scan_note = f"Scanned {len(stored_pages)} page(s) with Gemini Vision ({gemini.last_model_used})."
+                deep_tag = " [deep vision retry]" if retried_deep else ""
+                scan_note = f"Scanned {len(stored_pages)} page(s) with Gemini Vision ({gemini.last_model_used}){deep_tag}."
             except Exception as exc:
                 scan_note = f"Gemini Vision OCR failed ({exc}); fell back to offline parser."
                 offline_page_texts = [
@@ -866,7 +1012,11 @@ class ExamService:
                     ignore_table_names=ignore_table_names,
                 )
                 for g in ai_res.get("grades") or []:
-                    ai_grades_map[str(g.get("question_number", "")).strip()] = g
+                    if not isinstance(g, dict):
+                        continue
+                    rk = _resolve_question_number(str(g.get("question_number") or g.get("q") or "").strip(), questions)
+                    if rk:
+                        ai_grades_map[rk] = g
                 used_ai = True
             except Exception:
                 pass
@@ -946,6 +1096,189 @@ class ExamService:
             passing_threshold=threshold,
             manual_override=True,
         )
+
+    def scan_single_answer_item(
+        self,
+        submission_id: int,
+        answer_id: int,
+        file_path: str,
+        rotation: int = 0,
+    ) -> tuple[Submission, str, str]:
+        """Extract & grade a single student question from a close-up camera/gallery photo."""
+        sub = self.db.get_submission(submission_id)
+        if not sub:
+            raise ValueError("Submission not found.")
+        exam = self.db.get_exam(sub.exam_id)
+        if not exam:
+            raise ValueError("Exam not found.")
+
+        ans = next((a for a in sub.answers if a.id == answer_id), None)
+        if not ans:
+            raise ValueError("Answer item not found in this submission.")
+
+        questions = self.db.list_questions(sub.exam_id, set_label=sub.exam_set) or self.db.list_questions(sub.exam_id)
+        question = next((q for q in questions if q.id == ans.question_id), None)
+        if not question:
+            raise ValueError("Question definition not found.")
+
+        p = Path(file_path)
+        if not p.exists():
+            raise ValueError("Uploaded image file could not be read.")
+
+        ext = p.suffix.lower()
+        if ext in SUPPORTED_IMAGE_EXTS:
+            img_bytes, mime = preprocess_image_bytes(
+                p, rotation=int(rotation) % 360, max_dim=1600, enhance_handwriting=False, jpeg_quality=88
+            )
+            media_parts = [(mime, img_bytes)]
+        elif ext in SUPPORTED_PDF_EXTS:
+            media_parts = [("application/pdf", p.read_bytes())]
+        else:
+            raise ValueError("Unsupported file format. Please capture or select an image or PDF.")
+
+        settings = self.db.get_settings()
+        gemini = self._get_gemini()
+        grading_mode = settings.get("grading_mode", "hybrid")
+        use_sqlite = settings.get("use_sqlite_sandbox", "true").lower() == "true"
+        ignore_table_names = settings.get("ignore_table_names", "true").lower() == "true"
+        want_ai_grade = grading_mode in ("hybrid", "ai_only")
+
+        extracted_sql = ""
+        leg_note = ""
+        ai_grade: dict[str, Any] | None = None
+        ocr_note = ""
+
+        if gemini.is_configured:
+            try:
+                res = gemini.scan_single_item(
+                    page_media=media_parts,
+                    question=question,
+                    exam_title=exam.title,
+                    schema_description=exam.schema_description,
+                    include_grading=want_ai_grade,
+                    ignore_table_names=ignore_table_names,
+                    fast=True,
+                )
+                extracted_sql = str(
+                    res.get("extracted_sql") or res.get("sql") or res.get("student_sql") or res.get("answer") or ""
+                ).strip()
+                leg_note = str(res.get("legibility_note") or "").strip()
+
+                # Automatic deeper vision retry if fast pass returned blank
+                if not extracted_sql:
+                    res2 = gemini.scan_single_item(
+                        page_media=media_parts,
+                        question=question,
+                        exam_title=exam.title,
+                        schema_description=exam.schema_description,
+                        include_grading=want_ai_grade,
+                        ignore_table_names=ignore_table_names,
+                        fast=False,
+                    )
+                    sql2 = str(
+                        res2.get("extracted_sql") or res2.get("sql") or res2.get("student_sql") or res2.get("answer") or ""
+                    ).strip()
+                    if sql2:
+                        res = res2
+                        extracted_sql = sql2
+                        leg_note = str(res2.get("legibility_note") or "").strip()
+
+                if want_ai_grade and res.get("score") is not None and extracted_sql:
+                    ai_grade = {
+                        "question_number": question.question_number,
+                        "score": res.get("score"),
+                        "status": res.get("status", "partial"),
+                        "syntax_valid": res.get("syntax_valid", True),
+                        "feedback": res.get("feedback", ""),
+                    }
+                ocr_note = f"Gemini Vision ({gemini.last_model_used})"
+            except Exception as exc:
+                ocr_note = f"Gemini fallback ({exc})"
+
+        if not extracted_sql and ext in SUPPORTED_IMAGE_EXTS:
+            raw_ocr = clean_handwritten_ocr_sql(run_handwriting_ocr_offline(p))
+            if raw_ocr.strip():
+                # Strip leading question number prefix like '2.' or 'Q2.'
+                extracted_sql = re.sub(r"^\s*(?:Q(?:uestion)?\s*)?\d+[.)]\s*", "", raw_ocr.strip(), flags=re.I)
+                ocr_note = ocr_note or "Offline OCR"
+        elif not extracted_sql and ext in SUPPORTED_PDF_EXTS:
+            pdf_txt, _ = extract_pdf_content(p)
+            if pdf_txt.strip():
+                extracted_sql = pdf_txt.strip()
+                ocr_note = ocr_note or "PDF text"
+
+        struct = grade_question_structural(question, extracted_sql, ignore_table_names=ignore_table_names)
+        exec_match: bool | None = None
+        exec_note = ""
+        if extracted_sql and question.answer_sql.strip() and grading_mode != "ai_only" and use_sqlite:
+            exec_match, exec_note = execute_and_compare_sqlite(
+                exam.schema_sql,
+                exam.seed_sql,
+                question.answer_sql,
+                extracted_sql,
+                ignore_table_names=ignore_table_names,
+            )
+
+        if extracted_sql and struct["status"] != "exact" and ai_grade is None and want_ai_grade and gemini.is_configured:
+            try:
+                ai_res = gemini.grade_answers_semantic(
+                    exam.schema_description,
+                    [
+                        {
+                            "question_number": question.question_number,
+                            "question_prompt": question.prompt_text,
+                            "max_points": question.points,
+                            "canonical_answer_sql": question.answer_sql,
+                            "alternative_answers": question.alt_answers,
+                            "rubric": question.rubric,
+                            "student_sql": extracted_sql,
+                            "sandbox_check": exec_note,
+                        }
+                    ],
+                    ignore_table_names=ignore_table_names,
+                )
+                grades = ai_res.get("grades") or []
+                if grades:
+                    ai_grade = grades[0]
+            except Exception:
+                pass
+
+        fused = fuse_hybrid_grade(
+            question=question,
+            student_sql=extracted_sql,
+            structural=struct,
+            exec_match=exec_match,
+            exec_note=exec_note,
+            ai_grade=ai_grade,
+            grading_mode=grading_mode,
+        )
+        fb = fused["feedback"]
+        if leg_note:
+            fb = f"{fb} (OCR note: {leg_note})".strip()
+
+        threshold = float(settings.get("passing_percentage", "60") or 60)
+        updated = self.db.update_student_answer(
+            answer_id=answer_id,
+            submission_id=submission_id,
+            score=float(fused["score"]),
+            extracted_sql=extracted_sql,
+            feedback=fb,
+            status=str(fused["status"]),
+            passing_threshold=threshold,
+            manual_override=False,
+            syntax_valid=bool(fused["syntax_valid"]),
+            execution_match=fused["execution_match"],
+            update_exec_match=True,
+            source_pages="Item Camera",
+        )
+        if not updated:
+            raise ValueError("Failed to update submission.")
+
+        if extracted_sql:
+            msg = f"Extracted & graded Q{question.question_number} ({ocr_note}): {fused['score']}/{question.points} pts."
+        else:
+            msg = f"No handwritten SQL detected in photo for Q{question.question_number}. Try a closer, well-lit photo or edit manually."
+        return updated, extracted_sql, msg
 
     def remove_submission(self, submission_id: int) -> None:
         files = self.db.delete_submission(submission_id)

@@ -84,7 +84,7 @@ async function api(path, options = {}) {
 }
 
 // Client-side canvas compression so multi-page phone camera photos stay crisp AND well under Vercel's 4.5MB limit!
-async function compressImageIfNeeded(file, maxDim = 1400, quality = 0.80) {
+async function compressImageIfNeeded(file, maxDim = 1600, quality = 0.86) {
   if (!file.type || !file.type.startsWith("image/")) {
     return file;
   }
@@ -106,7 +106,7 @@ async function compressImageIfNeeded(file, maxDim = 1400, quality = 0.80) {
       ctx.drawImage(img, 0, 0, width, height);
       canvas.toBlob(
         (blob) => {
-          if (!blob) return resolve(file);
+          if (!blob || blob.size === 0) return resolve(file);
           const baseName = (file.name || "page").replace(/\.[^.]+$/, "");
           resolve(new File([blob], `${baseName}.jpg`, { type: "image/jpeg" }));
         },
@@ -731,7 +731,13 @@ function renderScanView() {
                   ${ans.execution_match === true ? `<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">▶ Sandbox OK</span>` : ""}
                   ${ans.manual_override ? `<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800">Override</span>` : ""}
                 </div>
-                <button data-edit-ans="${ans.id}" class="p-1.5 text-slate-500 hover:text-blue-700 rounded-lg shrink-0" title="Edit / Override">✏️</button>
+                <div class="flex items-center gap-1 shrink-0">
+                  <label title="Scan this item with Camera" class="cursor-pointer inline-flex items-center gap-1 ${!ans.extracted_sql ? "px-2 py-1 text-[11px] font-bold bg-blue-50 text-[#1E3A8A] border border-blue-200 hover:bg-blue-100" : "p-1.5 text-slate-500 hover:text-[#1E3A8A] hover:bg-blue-50"} rounded-lg transition">
+                    <span>📷${!ans.extracted_sql ? " Scan" : ""}</span>
+                    <input type="file" accept="image/*" capture="environment" data-scan-item-cam="${ans.id}" class="hidden" />
+                  </label>
+                  <button data-edit-ans="${ans.id}" class="p-1.5 text-slate-500 hover:text-blue-700 rounded-lg shrink-0" title="Edit / Override / Photo Extract">✏️</button>
+                </div>
               </div>
               <div class="code-box"><div class="text-[10px] font-bold text-amber-400 mb-1">STUDENT BOOKLET MYSQL</div>${esc(ans.extracted_sql || "(empty)")}</div>
               ${ans.expected_sql ? `<div class="code-box"><div class="text-[10px] font-bold text-emerald-400 mb-1">EXPECTED ANSWER KEY</div>${esc(ans.expected_sql)}</div>` : ""}
@@ -1409,12 +1415,13 @@ function bindScanEvents() {
   if (sm) sm.onchange = () => (state.scannerSetMode = sm.value);
 
   async function addBookletFiles(fileList) {
-    if (!fileList || !fileList.length) return;
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
     setBusy("Preparing page preview(s)...");
     try {
-      for (const f of fileList) {
+      for (const f of files) {
         const isPdf = (f.name || "").toLowerCase().endsWith(".pdf") || f.type === "application/pdf";
-        const prepared = isPdf ? f : await compressImageIfNeeded(f, 1400, 0.80);
+        const prepared = isPdf ? f : await compressImageIfNeeded(f, 1600, 0.86);
         const previewUrl = isPdf ? "" : URL.createObjectURL(prepared);
         state.queuedPages.push({
           file: prepared,
@@ -1424,7 +1431,7 @@ function bindScanEvents() {
           isPdf,
         });
       }
-      toast(`Added ${fileList.length} page(s). Queue: ${state.queuedPages.length} page(s).`, "success");
+      toast(`Added ${files.length} page(s). Queue: ${state.queuedPages.length} page(s).`, "success");
       render();
     } finally {
       setBusy(null);
@@ -1432,9 +1439,9 @@ function bindScanEvents() {
   }
 
   const cam = document.getElementById("input-booklet-camera");
-  if (cam) cam.onchange = (e) => addBookletFiles(e.target.files);
+  if (cam) cam.onchange = (e) => { const fs = Array.from(e.target.files || []); e.target.value = ""; addBookletFiles(fs); };
   const gal = document.getElementById("input-booklet-files");
-  if (gal) gal.onchange = (e) => addBookletFiles(e.target.files);
+  if (gal) gal.onchange = (e) => { const fs = Array.from(e.target.files || []); e.target.value = ""; addBookletFiles(fs); };
 
   const clr = document.getElementById("btn-clear-queue");
   if (clr) {
@@ -1676,14 +1683,66 @@ function bindScanEvents() {
     };
   }
 
+  async function scanSingleItemPhoto(subId, ans, file, onUpdated) {
+    if (!file) return;
+    setBusy(`Extracting & grading ${fmtQ(ans.question_number)}...`);
+    try {
+      const isPdf = (file.name || "").toLowerCase().endsWith(".pdf") || file.type === "application/pdf";
+      const prepared = isPdf ? file : await compressImageIfNeeded(file, 1600, 0.88);
+      const fd = new FormData();
+      fd.append("file", prepared, prepared.name || file.name || "item.jpg");
+      const res = await api(`/api/submissions/${subId}/answers/${ans.id}/scan-item`, {
+        method: "POST",
+        body: fd,
+      });
+      state.activeSubmission = res.submission;
+      toast(res.message, res.extracted_sql ? "success" : "error");
+      await refreshSubmissions();
+      if (onUpdated) {
+        const refreshedAns = (res.submission.answers || []).find((a) => a.id === ans.id);
+        onUpdated(res.submission, refreshedAns);
+      } else {
+        render();
+      }
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  document.querySelectorAll("[data-scan-item-cam]").forEach((inp) => {
+    inp.onchange = (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f || !state.activeSubmission) return;
+      const ans = state.activeSubmission.answers.find((a) => a.id === Number(inp.dataset.scanItemCam));
+      if (!ans) return;
+      scanSingleItemPhoto(state.activeSubmission.id, ans, f);
+    };
+  });
+
   document.querySelectorAll("[data-edit-ans]").forEach((btn) => {
     btn.onclick = () => {
       const sub = state.activeSubmission;
       const ans = sub.answers.find((a) => a.id === Number(btn.dataset.editAns));
       if (!ans) return;
       openModal(
-        `Edit / Override ${fmtQ(ans.question_number)}`,
+        `Edit / Scan ${fmtQ(ans.question_number)}`,
         `<div class="space-y-2.5">
+          <div class="bg-blue-50/70 border border-blue-200 rounded-xl p-2.5 space-y-1.5">
+            <div class="text-[11px] font-bold text-[#1E3A8A]">Extract Answer from Photo (if skipped or misread)</div>
+            <div class="grid grid-cols-2 gap-2">
+              <label class="cursor-pointer flex items-center justify-center gap-1.5 bg-[#1E3A8A] text-white font-bold text-xs py-2 rounded-xl hover:bg-blue-900">
+                <span>📷 Camera Extract</span>
+                <input id="ov-cam-file" type="file" accept="image/*" capture="environment" class="hidden" />
+              </label>
+              <label class="cursor-pointer flex items-center justify-center gap-1.5 bg-white text-[#1E3A8A] border border-blue-300 font-bold text-xs py-2 rounded-xl hover:bg-blue-50">
+                <span>🖼 Gallery Photo</span>
+                <input id="ov-gal-file" type="file" accept="image/*,.pdf" class="hidden" />
+              </label>
+            </div>
+          </div>
           <div><label class="text-xs font-semibold text-slate-600">Student Transcribed MySQL</label>
           <textarea id="ov-sql" rows="4" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono">${esc(ans.extracted_sql)}</textarea></div>
           <div><label class="text-xs font-semibold text-slate-600">Score (max ${fmtNum(ans.max_points)} pts)</label>
@@ -1691,10 +1750,31 @@ function bindScanEvents() {
           <div><label class="text-xs font-semibold text-slate-600">Feedback</label>
           <textarea id="ov-fb" rows="2" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs">${esc(ans.feedback)}</textarea></div>
         </div>`,
-        `<button onclick="closeModal()" class="px-3 py-2 text-xs font-semibold text-slate-600">Cancel</button>
+        `<button onclick="closeModal()" class="px-3 py-2 text-xs font-semibold text-slate-600">Close</button>
          <button id="ov-regrade" class="px-3 py-2 text-xs font-bold border border-blue-600 text-blue-700 rounded-xl">Re-Grade SQL</button>
          <button id="ov-save" class="px-4 py-2 text-xs font-bold bg-[#1E3A8A] text-white rounded-xl">Save Score</button>`
       );
+
+      const handleModalPhoto = (e) => {
+        const f = e.target.files && e.target.files[0];
+        e.target.value = "";
+        if (!f) return;
+        scanSingleItemPhoto(sub.id, ans, f, (_updatedSub, updatedAns) => {
+          if (updatedAns) {
+            const sqlEl = document.getElementById("ov-sql");
+            const scEl = document.getElementById("ov-score");
+            const fbEl = document.getElementById("ov-fb");
+            if (sqlEl) sqlEl.value = updatedAns.extracted_sql || "";
+            if (scEl) scEl.value = updatedAns.score ?? 0;
+            if (fbEl) fbEl.value = updatedAns.feedback || "";
+          }
+          render();
+        });
+      };
+      const ovCam = document.getElementById("ov-cam-file");
+      const ovGal = document.getElementById("ov-gal-file");
+      if (ovCam) ovCam.onchange = handleModalPhoto;
+      if (ovGal) ovGal.onchange = handleModalPhoto;
       document.getElementById("ov-save").onclick = async () => {
         const res = await api(`/api/submissions/${sub.id}/answers/${ans.id}`, {
           method: "PUT",

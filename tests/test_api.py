@@ -339,3 +339,125 @@ def test_ignore_table_names_awards_full_credit_when_logic_and_syntax_match(clien
     # Empty name rejected with 400
     r_bad = client.patch(f"/api/submissions/{sub['id']}", json={"student_name": "   "})
     assert r_bad.status_code == 400
+
+
+def test_two_values_insert_qnum_normalization_and_single_item_camera_scan(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image, ImageDraw
+    from core.exam_service import _collect_gemini_answers
+    from core.gemini_engine import GeminiEngine
+    from core.models import Question
+
+    cls_id = client.post("/api/classes", json={"name": "CCE104/L"}).json()["class"]["id"]
+    ex_id = client.post(f"/api/classes/{cls_id}/exams", json={"title": "DML 2-Values", "set_count": 1}).json()["exam"]["id"]
+    client.patch(
+        f"/api/exams/{ex_id}",
+        json={
+            "schema_sql": "CREATE TABLE employees (employeeNumber INT PRIMARY KEY, lastName VARCHAR(50), firstName VARCHAR(50));",
+            "seed_sql": "INSERT INTO employees (employeeNumber, lastName, firstName) VALUES (1, 'Seed', 'User');",
+        },
+    )
+
+    for qnum in ("1", "2", "3", "4", "5"):
+        client.post(
+            f"/api/exams/{ex_id}/questions",
+            json={
+                "set_label": "A",
+                "question_number": qnum,
+                "prompt_text": f"Insert 2 new employee records (Q{qnum})",
+                "points": 5,
+                "answer_sql": "INSERT INTO employees (employeeNumber, lastName, firstName) VALUES (100, 'Doe', 'John');",
+            },
+        )
+
+    # 1. Multi-row INSERT (2 VALUES tuples), two separate INSERTs, invalid missing comma, invalid col/val mismatch, and blank Q5
+    r_grade = client.post(
+        f"/api/exams/{ex_id}/manual-grade",
+        json={
+            "student_name": "Payot",
+            "student_id": "1323",
+            "selected_set": "A",
+            "sql_by_qnum": {
+                # Valid multi-row 2 VALUES with different table name & custom student values (even colliding with seed PK=1!)
+                "1": (
+                    "INSERT INTO tblemployees (employeeNumber, lastName, firstName) "
+                    "VALUES (1, 'Reyes', 'Anthony'), (2, 'Santos', 'Maria');"
+                ),
+                # Valid 2 separate INSERT statements
+                "2": (
+                    "INSERT INTO tblemployees (employeeNumber, lastName, firstName) VALUES (10, 'Cruz', 'Ana');\n"
+                    "INSERT INTO tblemployees (employeeNumber, lastName, firstName) VALUES (11, 'Lim', 'Mark');"
+                ),
+                # Invalid syntax: missing comma between the 2 VALUES tuples
+                "3": "INSERT INTO tblemployees (employeeNumber, lastName, firstName) VALUES (10, 'Cruz', 'Ana') (11, 'Lim', 'Mark');",
+                # Invalid syntax: column count (3) != value count (2) on second tuple
+                "4": "INSERT INTO tblemployees (employeeNumber, lastName, firstName) VALUES (10, 'Cruz', 'Ana'), (11, 'Lim');",
+                # Blank item (to test single-item camera extraction!)
+                "5": "",
+            },
+        },
+    )
+    assert r_grade.status_code == 200
+    sub = r_grade.json()["submission"]
+    by_q = {a["question_number"]: a for a in sub["answers"]}
+
+    assert by_q["1"]["score"] == 5.0
+    assert by_q["2"]["score"] == 5.0
+    assert by_q["3"]["score"] < 5.0
+    assert by_q["3"]["syntax_valid"] is False
+    assert by_q["4"]["score"] < 5.0
+    assert by_q["4"]["syntax_valid"] is False
+    assert by_q["5"]["score"] == 0.0
+    assert by_q["5"]["status"] == "blank"
+
+    # 2. Test resilient Q-number normalization (fixes 'Q1', 'q', '2.', 'DQL-3', and merging 2 statements for same Q!)
+    q_objs = [Question(id=i, exam_id=ex_id, set_label="A", question_number=str(i), prompt_text="", points=5) for i in range(1, 6)]
+    ocr_mock = {
+        "answers": [
+            {"question_number": "Q1", "extracted_sql": "INSERT INTO tblemployees VALUES (1, 'A', 'B');"},
+            {"question_number": "1.", "extracted_sql": "INSERT INTO tblemployees VALUES (2, 'C', 'D');"},
+            {"q": "Q4", "sql": "SELECT * FROM tblemployees;"},
+            {"question_number": "DQL-5", "student_sql": "DELETE FROM tblemployees WHERE lastName = 'Reyes';"},
+        ]
+    }
+    ex_map, _ = _collect_gemini_answers(ocr_mock, q_objs, want_ai_grade=False)
+    assert "1" in ex_map and "INSERT INTO tblemployees VALUES (2, 'C', 'D');" in ex_map["1"]["extracted_sql"]
+    assert ex_map["4"]["extracted_sql"] == "SELECT * FROM tblemployees;"
+    assert ex_map["5"]["extracted_sql"] == "DELETE FROM tblemployees WHERE lastName = 'Reyes';"
+
+    # 3. Test per-item camera extraction endpoint on skipped Q5 (with mocked Gemini Vision single-item scan)
+    client.put("/api/settings", json={"gemini_api_key": "test-dummy-key"})
+
+    def _fake_single_item(self, *args, **kwargs):
+        self.last_model_used = "gemini-3.1-flash-lite"
+        return {
+            "extracted_sql": (
+                "INSERT INTO tblemployees (employeeNumber, lastName, firstName) "
+                "VALUES (201, 'Tan', 'Leo'), (202, 'Go', 'Bea');"
+            ),
+            "score": 5.0,
+            "status": "exact",
+            "syntax_valid": True,
+            "feedback": "Valid 2-VALUES INSERT syntax.",
+        }
+
+    monkeypatch.setattr(GeminiEngine, "scan_single_item", _fake_single_item)
+
+    img = Image.new("RGB", (600, 240), color="white")
+    ImageDraw.Draw(img).text((20, 40), "5. INSERT INTO tblemployees ...", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+
+    q5_ans_id = by_q["5"]["id"]
+    r_item = client.post(
+        f"/api/submissions/{sub['id']}/answers/{q5_ans_id}/scan-item",
+        files={"file": ("q5_closeup.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert r_item.status_code == 200
+    body = r_item.json()
+    assert "VALUES (201, 'Tan', 'Leo'), (202, 'Go', 'Bea')" in body["extracted_sql"]
+    updated_by_q = {a["question_number"]: a for a in body["submission"]["answers"]}
+    assert updated_by_q["5"]["score"] == 5.0
+    assert updated_by_q["5"]["source_pages"] == "Item Camera"
+    # Earlier items remained intact
+    assert updated_by_q["1"]["score"] == 5.0
+    assert updated_by_q["2"]["score"] == 5.0
