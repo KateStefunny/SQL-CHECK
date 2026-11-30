@@ -196,13 +196,175 @@ _COMMON_TYPOS = {
 }
 
 
-def normalize_sql(sql: str) -> str:
+def _extract_ordered_tables(sql: str) -> list[str]:
+    """Extract unique table names in order of first appearance, ignoring string literals."""
+    if not sql:
+        return []
+    no_strings = re.sub(r"'[^']*'|\"[^\"]*\"", " '' ", sql)
+    tables: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        lo = name.lower()
+        if lo.upper() not in _SQL_KEYWORDS and lo not in seen:
+            seen.add(lo)
+            tables.append(name)
+
+    for m in re.finditer(
+        r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?`?([a-zA-Z_]\w*)`?",
+        no_strings,
+        flags=re.IGNORECASE,
+    ):
+        _add(m.group(1))
+
+    # Also capture comma-separated tables inside FROM clauses (e.g., FROM t1 a, t2 b WHERE ...)
+    for m in re.finditer(
+        r"\bFROM\s+([^;()]+?)(?=\b(?:WHERE|JOIN|INNER|LEFT|RIGHT|CROSS|FULL|ORDER|GROUP|HAVING|LIMIT|UNION)\b|;|$)",
+        no_strings,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        for piece in m.group(1).split(","):
+            tok = re.match(r"\s*`?([a-zA-Z_]\w*)`?", piece)
+            if tok:
+                _add(tok.group(1))
+
+    return tables
+
+
+def _table_stem(name: str) -> str:
+    """Normalize common table naming conventions (tbl_employees / tblemployees / employees -> employee)."""
+    s = name.lower().strip()
+    s = re.sub(r"^(?:tbl_|tbl|tb_|t_)", "", s)
+    s = s.replace("_", "")
+    if len(s) > 4 and s.endswith("ies"):
+        s = s[:-3] + "y"
+    elif len(s) > 3 and s.endswith("s") and not s.endswith("ss"):
+        s = s[:-1]
+    return s
+
+
+def _replace_table_refs(sql: str, mapping: dict[str, str]) -> str:
+    """Replace table references in SQL (in table clauses and qualified table.col prefixes) without touching string literals."""
+    if not sql or not mapping:
+        return sql
+    lower_map = {k.lower(): v for k, v in mapping.items()}
+
+    # Split preserving quoted strings so literals like 'employees' are never modified
+    parts = re.split(r"('(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\")", sql)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg:
+            continue
+
+        # 1. Replace table names directly following FROM / JOIN / INTO / UPDATE / TABLE
+        def _repl_clause(m: re.Match[str]) -> str:
+            prefix, quote1, ident, quote2 = m.group(1), m.group(2) or "", m.group(3), m.group(4) or ""
+            rep = lower_map.get(ident.lower())
+            if rep is None:
+                return m.group(0)
+            return f"{prefix}{quote1}{rep}{quote2}"
+
+        seg = re.sub(
+            r"(\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?)(`?)([a-zA-Z_]\w*)(`?)",
+            _repl_clause,
+            seg,
+            flags=re.IGNORECASE,
+        )
+
+        # 2. Replace comma-separated table names inside FROM clauses
+        def _repl_from_list(m: re.Match[str]) -> str:
+            head, body = m.group(1), m.group(2)
+            chunks = body.split(",")
+            out_chunks = []
+            for ch in chunks:
+                tm = re.match(r"^(\s*)(`?)([a-zA-Z_]\w*)(`?)(.*)$", ch, flags=re.DOTALL)
+                if tm and tm.group(3).lower() in lower_map:
+                    out_chunks.append(
+                        f"{tm.group(1)}{tm.group(2)}{lower_map[tm.group(3).lower()]}{tm.group(4)}{tm.group(5)}"
+                    )
+                else:
+                    out_chunks.append(ch)
+            return head + ",".join(out_chunks)
+
+        seg = re.sub(
+            r"(\bFROM\s+)([^;()]+?)(?=\b(?:WHERE|JOIN|INNER|LEFT|RIGHT|CROSS|FULL|ORDER|GROUP|HAVING|LIMIT|UNION)\b|;|$)",
+            _repl_from_list,
+            seg,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+        # 3. Replace qualified table prefixes (e.g. tblemployees.lastName -> employees.lastName)
+        def _repl_qual(m: re.Match[str]) -> str:
+            q1, ident, q2 = m.group(1) or "", m.group(2), m.group(3) or ""
+            rep = lower_map.get(ident.lower())
+            if rep is None:
+                return m.group(0)
+            return f"{q1}{rep}{q2}."
+
+        seg = re.sub(r"(`?)([a-zA-Z_]\w*)(`?)\.", _repl_qual, seg)
+        parts[idx] = seg
+
+    return "".join(parts)
+
+
+def _remap_student_tables_to_key(student_sql: str, key_sql: str) -> str:
+    """Remap student table names to corresponding answer-key table names for logic-focused verification."""
+    stu_tables = _extract_ordered_tables(student_sql)
+    key_tables = _extract_ordered_tables(key_sql)
+    if not stu_tables or not key_tables:
+        return student_sql
+
+    key_lower = {k.lower(): k for k in key_tables}
+    used_keys: set[str] = set()
+    mapping: dict[str, str] = {}
+
+    # Pass 1: Keep tables that already match an answer-key table exactly
+    unmatched_stu: list[str] = []
+    for st in stu_tables:
+        if st.lower() in key_lower:
+            used_keys.add(st.lower())
+        else:
+            unmatched_stu.append(st)
+
+    if not unmatched_stu:
+        return student_sql
+
+    remaining_keys = [k for k in key_tables if k.lower() not in used_keys]
+
+    # Pass 2: Match by normalized stem (e.g. tblemployees -> employees, tbl_orders -> orders)
+    still_unmatched: list[str] = []
+    for st in unmatched_stu:
+        st_stem = _table_stem(st)
+        hit = next((k for k in remaining_keys if _table_stem(k) == st_stem), None)
+        if hit:
+            mapping[st] = hit
+            remaining_keys.remove(hit)
+        else:
+            still_unmatched.append(st)
+
+    # Pass 3: Positional fallback for arbitrary table names (e.g. staff -> employees)
+    for st in still_unmatched:
+        if remaining_keys:
+            mapping[st] = remaining_keys.pop(0)
+        elif len(key_tables) == 1:
+            mapping[st] = key_tables[0]
+
+    return _replace_table_refs(student_sql, mapping)
+
+
+def normalize_sql(sql: str, ignore_table_names: bool = False) -> str:
     """Canonicalize SQL string for exact/structural equivalence comparisons."""
     if not sql:
         return ""
+    src = sql.strip()
+    if ignore_table_names:
+        tbls = _extract_ordered_tables(src)
+        if tbls:
+            placeholder_map = {t: f"__TBL{i}__" for i, t in enumerate(tbls, start=1)}
+            src = _replace_table_refs(src, placeholder_map)
     # Strip SQL comments
     cleaned = sqlparse.format(
-        sql.strip(),
+        src,
         strip_comments=True,
         keyword_case="upper",
         reindent=False,
@@ -419,6 +581,7 @@ def execute_and_compare_sqlite(
     seed_sql: str,
     key_sql: str,
     student_sql: str,
+    ignore_table_names: bool = True,
 ) -> tuple[bool | None, str]:
     """Run answer key & student query in isolated in-memory SQLite sandboxes and compare outputs.
 
@@ -428,6 +591,10 @@ def execute_and_compare_sqlite(
         return None, ""
     if not schema_sql.strip() and not key_sql.strip().upper().startswith("CREATE"):
         return None, ""
+
+    effective_student_sql = (
+        _remap_student_tables_to_key(student_sql, key_sql) if ignore_table_names else student_sql
+    )
 
     def _run_one(query: str) -> tuple[bool, Any, str]:
         conn = sqlite3.connect(":memory:")
@@ -454,7 +621,7 @@ def execute_and_compare_sqlite(
     if not key_ok:
         return None, f"Sandbox skipped (key DDL/dialect: {key_err})"
 
-    stu_ok, stu_res, stu_err = _run_one(student_sql)
+    stu_ok, stu_res, stu_err = _run_one(effective_student_sql)
     if not stu_ok:
         return False, f"SQLite sandbox execution error: {stu_err}"
 
@@ -610,6 +777,7 @@ def _round_score(value: float, max_points: float) -> float:
 def grade_question_structural(
     question: Question,
     student_sql: str,
+    ignore_table_names: bool = True,
 ) -> dict[str, Any]:
     """Deterministic offline MySQL structural & partial-credit evaluation."""
     max_pts = float(question.points)
@@ -634,9 +802,9 @@ def grade_question_structural(
             + (" " + "; ".join(analysis.syntax_errors) if analysis.syntax_errors else ""),
         }
 
-    stu_norm = normalize_sql(stu_raw)
+    stu_norm = normalize_sql(stu_raw, ignore_table_names=False)
     for cand in key_candidates:
-        if stu_norm == normalize_sql(cand):
+        if stu_norm == normalize_sql(cand, ignore_table_names=False):
             return {
                 "score": max_pts,
                 "status": "exact",
@@ -645,6 +813,21 @@ def grade_question_structural(
             }
 
     stu_an = analyze_mysql_statement(stu_raw)
+    if ignore_table_names and stu_an.syntax_valid:
+        stu_norm_agnostic = normalize_sql(stu_raw, ignore_table_names=True)
+        for cand in key_candidates:
+            remapped_stu = _remap_student_tables_to_key(stu_raw, cand)
+            if (
+                stu_norm_agnostic == normalize_sql(cand, ignore_table_names=True)
+                or normalize_sql(remapped_stu, ignore_table_names=False) == normalize_sql(cand, ignore_table_names=False)
+            ):
+                return {
+                    "score": max_pts,
+                    "status": "exact",
+                    "syntax_valid": True,
+                    "feedback": "Logic and MySQL syntax match the answer key (table name difference ignored).",
+                }
+
     best_ratio = -1.0
     best_notes: list[str] = []
 
@@ -658,10 +841,21 @@ def grade_question_structural(
             notes.append(f"Expected {key_an.command} statement, found {stu_an.command or 'unknown'}.")
 
         # 2. Tables match (20%)
-        tbl_score = _jaccard(stu_an.tables, key_an.tables)
-        missing_tbls = key_an.tables - stu_an.tables
-        if missing_tbls:
-            notes.append(f"Missing table(s): {', '.join(sorted(missing_tbls))}.")
+        if ignore_table_names:
+            if not key_an.tables:
+                tbl_score = 1.0
+            elif not stu_an.tables:
+                tbl_score = 0.0
+                notes.append("Missing table name.")
+            else:
+                tbl_score = min(1.0, len(stu_an.tables) / max(1, len(key_an.tables)))
+                if len(stu_an.tables) < len(key_an.tables):
+                    notes.append(f"Expected {len(key_an.tables)} table(s), found {len(stu_an.tables)}.")
+        else:
+            tbl_score = _jaccard(stu_an.tables, key_an.tables)
+            missing_tbls = key_an.tables - stu_an.tables
+            if missing_tbls:
+                notes.append(f"Missing table(s): {', '.join(sorted(missing_tbls))}.")
 
         # 3. Clauses match (20%)
         clause_score = _jaccard(stu_an.clauses, key_an.clauses)

@@ -947,6 +947,26 @@ class Database:
         sub.answers = self._get_answers(submission_id)
         return sub
 
+    def update_submission_student(
+        self,
+        submission_id: int,
+        student_name: str,
+        student_id: str | None = None,
+    ) -> Submission | None:
+        clean_name = (student_name or "").strip()
+        if not clean_name:
+            raise ValueError("Student name cannot be empty.")
+        with self._session() as s:
+            existing = s.fetchone("SELECT id, student_id FROM submissions WHERE id = ?", (submission_id,))
+            if not existing:
+                return None
+            final_id = existing["student_id"] if student_id is None else student_id.strip()
+            s.execute(
+                "UPDATE submissions SET student_name = ?, student_id = ? WHERE id = ?",
+                (clean_name, final_id, submission_id),
+            )
+        return self.get_submission(submission_id)
+
     def delete_submission(self, submission_id: int) -> list[str]:
         paths: list[str] = []
         with self._session() as s:

@@ -540,6 +540,7 @@ class ExamService:
             try:
                 default_qs = questions_by_set.get(resolved_set) or questions_by_set[available_sets[0]]
                 want_ai_grade = settings.get("grading_mode", "hybrid") in ("hybrid", "ai_only")
+                ignore_tbls = settings.get("ignore_table_names", "true").lower() == "true"
                 ocr_res = gemini.scan_multipage_booklet(
                     page_media=media_parts,
                     questions=default_qs,
@@ -549,6 +550,7 @@ class ExamService:
                     sets_questions=questions_by_set if auto_detect_mode else None,
                     forced_set=forced_set,
                     include_grading=want_ai_grade,
+                    ignore_table_names=ignore_tbls,
                 )
                 if not detected_name and ocr_res.get("student_name"):
                     detected_name = str(ocr_res["student_name"]).strip()
@@ -810,6 +812,7 @@ class ExamService:
     ) -> tuple[list[StudentAnswer], str]:
         grading_mode = settings.get("grading_mode", "hybrid")
         use_sqlite = settings.get("use_sqlite_sandbox", "true").lower() == "true"
+        ignore_table_names = settings.get("ignore_table_names", "true").lower() == "true"
 
         structural_results: dict[str, dict[str, Any]] = {}
         sandbox_results: dict[str, tuple[bool | None, str]] = {}
@@ -819,14 +822,18 @@ class ExamService:
         for q in questions:
             item = extracted_map.get(q.question_number, {})
             stu_sql = item.get("extracted_sql", "").strip()
-            struct = grade_question_structural(q, stu_sql)
+            struct = grade_question_structural(q, stu_sql, ignore_table_names=ignore_table_names)
             structural_results[q.question_number] = struct
 
             exec_match: bool | None = None
             exec_note = ""
             if stu_sql and q.answer_sql.strip() and grading_mode != "ai_only" and use_sqlite:
                 exec_match, exec_note = execute_and_compare_sqlite(
-                    exam.schema_sql, exam.seed_sql, q.answer_sql, stu_sql
+                    exam.schema_sql,
+                    exam.seed_sql,
+                    q.answer_sql,
+                    stu_sql,
+                    ignore_table_names=ignore_table_names,
                 )
             sandbox_results[q.question_number] = (exec_match, exec_note)
 
@@ -853,7 +860,11 @@ class ExamService:
         used_ai = bool(ai_grades_map)
         if ai_candidates:
             try:
-                ai_res = gemini.grade_answers_semantic(exam.schema_description, ai_candidates)
+                ai_res = gemini.grade_answers_semantic(
+                    exam.schema_description,
+                    ai_candidates,
+                    ignore_table_names=ignore_table_names,
+                )
                 for g in ai_res.get("grades") or []:
                     ai_grades_map[str(g.get("question_number", "")).strip()] = g
                 used_ai = True

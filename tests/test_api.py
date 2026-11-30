@@ -221,3 +221,121 @@ def test_multipage_image_scan_serverless_rescan_and_override(client: TestClient)
     r_sw = client.post(f"/api/submissions/{new_sub['id']}/switch-set", json={"new_set": "B"})
     assert r_sw.status_code == 200
     assert r_sw.json()["submission"]["exam_set"] == "B"
+
+
+def test_ignore_table_names_awards_full_credit_when_logic_and_syntax_match(client: TestClient) -> None:
+    cls_id = client.post("/api/classes", json={"name": "CCE104/L"}).json()["class"]["id"]
+    ex_id = client.post(f"/api/classes/{cls_id}/exams", json={"title": "DML Lab", "set_count": 1}).json()["exam"]["id"]
+
+    # Provide SQLite-compatible schema & seed using table name 'employees'
+    client.patch(
+        f"/api/exams/{ex_id}",
+        json={
+            "schema_sql": (
+                "CREATE TABLE employees (employeeNumber INT PRIMARY KEY, lastName VARCHAR(50), firstName VARCHAR(50));"
+            ),
+            "seed_sql": (
+                "INSERT INTO employees (employeeNumber, lastName, firstName) VALUES (1, 'Reyes', 'Anthony');\n"
+                "INSERT INTO employees (employeeNumber, lastName, firstName) VALUES (2, 'Cruz', 'Maria');"
+            ),
+        },
+    )
+
+    client.post(
+        f"/api/exams/{ex_id}/questions",
+        json={
+            "set_label": "A",
+            "question_number": "1",
+            "prompt_text": "Insert employee Reyes",
+            "points": 5,
+            "answer_sql": "INSERT INTO employees (employeeNumber, lastName, firstName) VALUES (3, 'Santos', 'Ana');",
+        },
+    )
+    client.post(
+        f"/api/exams/{ex_id}/questions",
+        json={
+            "set_label": "A",
+            "question_number": "2",
+            "prompt_text": "Delete employee Reyes",
+            "points": 5,
+            "answer_sql": "DELETE FROM employees WHERE lastName = 'Reyes';",
+        },
+    )
+    client.post(
+        f"/api/exams/{ex_id}/questions",
+        json={
+            "set_label": "A",
+            "question_number": "3",
+            "prompt_text": "List all employees ordered by lastName ascending",
+            "points": 5,
+            "answer_sql": "SELECT * FROM employees ORDER BY lastName ASC;",
+        },
+    )
+    client.post(
+        f"/api/exams/{ex_id}/questions",
+        json={
+            "set_label": "A",
+            "question_number": "4",
+            "prompt_text": "Wrong filter check",
+            "points": 5,
+            "answer_sql": "DELETE FROM employees WHERE lastName = 'Reyes';",
+        },
+    )
+
+    # Default setting ignore_table_names=True:
+    # Q1 uses 'tblemployees', Q2 uses 'tblemployees', Q3 uses completely different name 'staff_list' (and omits optional ASC),
+    # Q4 uses 'tblemployees' but wrong filter value ('Cruz' instead of 'Reyes') -> must STILL lose points!
+    r_grade = client.post(
+        f"/api/exams/{ex_id}/manual-grade",
+        json={
+            "student_name": "Anthony Reyes",
+            "selected_set": "A",
+            "sql_by_qnum": {
+                "1": "INSERT INTO tblemployees (employeeNumber, lastName, firstName) VALUES (3, 'Santos', 'Ana');",
+                "2": "DELETE FROM tblemployees WHERE lastName = 'Reyes';",
+                "3": "SELECT * FROM staff_list ORDER BY lastName;",
+                "4": "DELETE FROM tblemployees WHERE lastName = 'Cruz';",
+            },
+        },
+    )
+    assert r_grade.status_code == 200
+    sub = r_grade.json()["submission"]
+    by_q = {a["question_number"]: a for a in sub["answers"]}
+
+    assert by_q["1"]["score"] == 5.0
+    assert "no such table" not in by_q["1"]["feedback"].lower()
+    assert by_q["2"]["score"] == 5.0
+    assert "no such table" not in by_q["2"]["feedback"].lower()
+    assert by_q["3"]["score"] == 5.0
+    assert by_q["3"]["execution_match"] is True
+    assert by_q["4"]["score"] < 5.0  # Real logic error (wrong literal) is still penalized!
+
+    # Turning ignore_table_names OFF restores strict table name checking
+    r_set = client.put("/api/settings", json={"ignore_table_names": False})
+    assert r_set.status_code == 200
+    assert r_set.json()["ignore_table_names"] is False
+
+    r_re = client.post(f"/api/submissions/{sub['id']}/regrade", json={})
+    assert r_re.status_code == 200
+    re_by_q = {a["question_number"]: a for a in r_re.json()["submission"]["answers"]}
+    assert re_by_q["2"]["score"] < 5.0
+    assert "no such table" in re_by_q["2"]["feedback"].lower()
+
+    # Test updating student name & ID directly via PATCH /api/submissions/{id}
+    r_upd = client.patch(
+        f"/api/submissions/{sub['id']}",
+        json={"student_name": "Anthony M. Reyes", "student_id": "2024-0077"},
+    )
+    assert r_upd.status_code == 200
+    assert r_upd.json()["submission"]["student_name"] == "Anthony M. Reyes"
+    assert r_upd.json()["submission"]["student_id"] == "2024-0077"
+
+    # Verify updated name appears in summary and CSV export
+    r_sum = client.get(f"/api/exams/{ex_id}/summary")
+    assert r_sum.json()["summary"]["submissions"][0]["student_name"] == "Anthony M. Reyes"
+    r_csv = client.get(f"/api/exams/{ex_id}/export/csv")
+    assert "Anthony M. Reyes" in r_csv.text
+
+    # Empty name rejected with 400
+    r_bad = client.patch(f"/api/submissions/{sub['id']}", json={"student_name": "   "})
+    assert r_bad.status_code == 400

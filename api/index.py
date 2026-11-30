@@ -142,6 +142,11 @@ class RegradeReq(BaseModel):
     student_id: str | None = None
 
 
+class SubmissionUpdateReq(BaseModel):
+    student_name: str
+    student_id: str | None = None
+
+
 class SwitchSetReq(BaseModel):
     new_set: str
 
@@ -155,6 +160,7 @@ class SettingsUpdateReq(BaseModel):
     gemini_model: str | None = None
     grading_mode: str | None = None
     use_sqlite_sandbox: bool | None = None
+    ignore_table_names: bool | None = None
     passing_percentage: int | None = None
 
 
@@ -212,6 +218,7 @@ def api_get_settings() -> dict[str, Any]:
         "gemini_model": cfg.get("gemini_model", "gemini-3.1-flash-lite"),
         "grading_mode": cfg.get("grading_mode", "hybrid"),
         "use_sqlite_sandbox": cfg.get("use_sqlite_sandbox", "true").lower() == "true",
+        "ignore_table_names": cfg.get("ignore_table_names", "true").lower() == "true",
         "passing_percentage": int(float(cfg.get("passing_percentage", "60") or 60)),
         "available_models": AVAILABLE_GEMINI_MODELS,
         "storage": svc.db.storage_info,
@@ -230,6 +237,8 @@ def api_update_settings(req: SettingsUpdateReq) -> dict[str, Any]:
         updates["grading_mode"] = req.grading_mode
     if req.use_sqlite_sandbox is not None:
         updates["use_sqlite_sandbox"] = "true" if req.use_sqlite_sandbox else "false"
+    if req.ignore_table_names is not None:
+        updates["ignore_table_names"] = "true" if req.ignore_table_names else "false"
     if req.passing_percentage is not None:
         updates["passing_percentage"] = str(max(1, min(100, int(req.passing_percentage))))
     if updates:
@@ -600,6 +609,22 @@ def api_override_answer(submission_id: int, answer_id: int, req: AnswerOverrideR
         feedback=req.feedback,
     )
     if not sub:
+        raise HTTPException(status_code=404, detail="Submission not found.")
+    return {"submission": api_get_submission(submission_id)["submission"]}
+
+
+@app.patch("/api/submissions/{submission_id}")
+def api_update_submission_student(submission_id: int, req: SubmissionUpdateReq) -> dict[str, Any]:
+    svc = get_service()
+    try:
+        updated = svc.db.update_submission_student(
+            submission_id=submission_id,
+            student_name=req.student_name,
+            student_id=req.student_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
         raise HTTPException(status_code=404, detail="Submission not found.")
     return {"submission": api_get_submission(submission_id)["submission"]}
 

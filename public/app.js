@@ -663,11 +663,14 @@ function renderScanView() {
 
       <div class="bg-white border-2 border-blue-500 rounded-2xl p-4 space-y-3 shadow-xs">
         <div class="flex items-start justify-between gap-2">
-          <div>
-            <div class="font-extrabold text-slate-900 text-base">${esc(sub.student_name)}</div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <div class="font-extrabold text-slate-900 text-base truncate">${esc(sub.student_name)}</div>
+              <button id="btn-edit-student" title="Edit Student Name & ID" class="px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg shrink-0">✏️ Edit</button>
+            </div>
             <div class="text-[11px] text-slate-500">ID: ${esc(sub.student_id || "N/A")} • ${sub.page_count} page(s) • ${esc(sub.scanned_at)}</div>
           </div>
-          <span class="px-2.5 py-1 rounded-full text-xs font-bold ${passCls}">${sub.passed ? "✓ PASSED" : "✕ FAILED"}</span>
+          <span class="px-2.5 py-1 rounded-full text-xs font-bold shrink-0 ${passCls}">${sub.passed ? "✓ PASSED" : "✕ FAILED"}</span>
         </div>
 
         ${ex.set_count > 1 ? `
@@ -699,9 +702,10 @@ function renderScanView() {
           </div>
         ` : ""}
 
-        <div class="flex gap-2">
-          <button id="btn-view-pages" class="flex-1 bg-blue-50 text-[#1E3A8A] font-bold text-xs py-2 rounded-xl hover:bg-blue-100">🖼 Pages (${sub.page_count})</button>
-          ${sub.page_count > 0 ? `<button id="btn-rescan-sub" class="flex-1 bg-violet-50 text-violet-800 font-bold text-xs py-2 rounded-xl hover:bg-violet-100">✦ Re-Scan</button>` : ""}
+        <div class="flex flex-wrap gap-2">
+          <button id="btn-view-pages" class="flex-1 bg-blue-50 text-[#1E3A8A] font-bold text-xs py-2 px-2 rounded-xl hover:bg-blue-100">🖼 Pages (${sub.page_count})</button>
+          <button id="btn-regrade-sub" class="flex-1 bg-emerald-50 text-emerald-800 font-bold text-xs py-2 px-2 rounded-xl hover:bg-emerald-100">↻ Re-Grade</button>
+          ${sub.page_count > 0 ? `<button id="btn-rescan-sub" class="flex-1 bg-violet-50 text-violet-800 font-bold text-xs py-2 px-2 rounded-xl hover:bg-violet-100">✦ Re-Scan</button>` : ""}
           <button id="btn-del-sub" class="px-3 text-red-600 border border-red-200 rounded-xl text-xs font-bold hover:bg-red-50">🗑</button>
         </div>
       </div>
@@ -890,6 +894,7 @@ function renderSummaryView() {
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
                     <span class="font-bold text-sm text-slate-900 truncate">${esc(sub.student_name)}</span>
+                    <button data-edit-sub-student="${sub.id}" title="Edit Student Name & ID" class="px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md shrink-0">✏️</button>
                     ${s.set_count > 1 ? `<span class="text-[10px] font-bold bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full">Set ${esc(sub.exam_set)}</span>` : ""}
                   </div>
                   <div class="text-[11px] text-slate-500">ID: ${esc(sub.student_id || "-")} • ${sub.page_count} page(s)</div>
@@ -1582,6 +1587,37 @@ function bindScanEvents() {
     };
   }
 
+  const btnEditStu = document.getElementById("btn-edit-student");
+  if (btnEditStu && state.activeSubmission) {
+    btnEditStu.onclick = () => openEditStudentModal(state.activeSubmission, async (updated) => {
+      state.activeSubmission = updated;
+      await refreshSubmissions();
+      render();
+    });
+  }
+
+  const btnRegrade = document.getElementById("btn-regrade-sub");
+  if (btnRegrade && state.activeSubmission) {
+    btnRegrade.onclick = async () => {
+      setBusy("Re-grading extracted SQL answers...");
+      try {
+        const res = await api(`/api/submissions/${state.activeSubmission.id}/regrade`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        state.activeSubmission = res.submission;
+        toast(res.message, "success");
+        await refreshSubmissions();
+        render();
+      } catch (e) {
+        toast(e.message, "error");
+      } finally {
+        setBusy(null);
+      }
+    };
+  }
+
   const btnRescan = document.getElementById("btn-rescan-sub");
   if (btnRescan && state.activeSubmission) {
     btnRescan.onclick = async () => {
@@ -1700,6 +1736,46 @@ function bindScanEvents() {
   });
 }
 
+function openEditStudentModal(sub, onSaved) {
+  openModal(
+    "Edit Student Info",
+    `<div class="space-y-3">
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Student Name *</label>
+        <input id="edit-stu-name" type="text" value="${esc(sub.student_name === "Unnamed Student" ? "" : (sub.student_name || ""))}" placeholder="e.g., Juan Dela Cruz" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm" />
+      </div>
+      <div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Student ID (optional)</label>
+        <input id="edit-stu-id" type="text" value="${esc(sub.student_id || "")}" placeholder="e.g., 2024-10123" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm" />
+      </div>
+    </div>`,
+    `<button onclick="closeModal()" class="px-3.5 py-2 text-xs font-semibold text-slate-600">Cancel</button>
+     <button id="btn-save-stu-info" class="px-4 py-2 text-xs font-bold bg-[#1E3A8A] text-white rounded-xl">Save Student</button>`
+  );
+  const nameInp = document.getElementById("edit-stu-name");
+  const idInp = document.getElementById("edit-stu-id");
+  const saveFn = async () => {
+    const newName = nameInp.value.trim();
+    if (!newName) return toast("Please enter a student name.", "error");
+    try {
+      const res = await api(`/api/submissions/${sub.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ student_name: newName, student_id: idInp.value.trim() }),
+      });
+      closeModal();
+      toast(`Updated student to ${res.submission.student_name}.`, "success");
+      if (onSaved) await onSaved(res.submission);
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  document.getElementById("btn-save-stu-info").onclick = saveFn;
+  nameInp.onkeydown = (e) => { if (e.key === "Enter") saveFn(); };
+  idInp.onkeydown = (e) => { if (e.key === "Enter") saveFn(); };
+  setTimeout(() => nameInp.focus(), 50);
+}
+
 function bindSummaryEvents() {
   const sc = document.getElementById("sum-sel-class");
   if (sc) sc.onchange = async () => { state.activeClassId = Number(sc.value); state.activeExamId = null; await loadAndRenderCurrentTab(); };
@@ -1707,6 +1783,20 @@ function bindSummaryEvents() {
   if (se) se.onchange = async () => { state.activeExamId = Number(se.value); state.summarySetFilter = "ALL"; await loadAndRenderCurrentTab(); };
   const ss = document.getElementById("sum-sel-set");
   if (ss) ss.onchange = async () => { state.summarySetFilter = ss.value; await loadAndRenderCurrentTab(); };
+
+  document.querySelectorAll("[data-edit-sub-student]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const sid = Number(btn.dataset.editSubStudent);
+      const sub = (state.summary && state.summary.submissions || []).find((x) => x.id === sid);
+      if (!sub) return;
+      openEditStudentModal(sub, async (updated) => {
+        if (state.activeSubmissionId === sid) state.activeSubmission = updated;
+        await refreshSummary();
+        render();
+      });
+    };
+  });
 
   document.querySelectorAll("[data-inspect-sub]").forEach((card) => {
     card.onclick = async () => {
@@ -1767,6 +1857,14 @@ async function openSettingsModal() {
           SQLite Sandbox Check
         </label>
       </div>
+
+      <label class="flex items-start gap-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 cursor-pointer">
+        <input id="set-ignore-tables" type="checkbox" ${s.ignore_table_names !== false ? "checked" : ""} class="w-4 h-4 mt-0.5 accent-[#1E3A8A] shrink-0" />
+        <span>
+          <strong class="text-slate-800 block">Ignore Table Name Differences</strong>
+          <span class="text-[11px] text-slate-500">Award full credit regardless of table name (e.g. <code>tblemployees</code> vs <code>employees</code>) when SQL logic and syntax match the answer key.</span>
+        </span>
+      </label>
     </div>`,
     `<button onclick="closeModal()" class="px-3.5 py-2 text-xs font-semibold text-slate-600">Cancel</button>
      <button id="btn-save-settings" class="px-4 py-2 text-xs font-bold bg-[#1E3A8A] text-white rounded-xl">Save Settings</button>`
@@ -1799,6 +1897,7 @@ async function openSettingsModal() {
       gemini_model: document.getElementById("set-model").value,
       grading_mode: document.getElementById("set-mode").value,
       use_sqlite_sandbox: document.getElementById("set-sqlite").checked,
+      ignore_table_names: document.getElementById("set-ignore-tables").checked,
       passing_percentage: Number(document.getElementById("set-pass").value || 60),
     };
     if (keyVal) payload.gemini_api_key = keyVal;

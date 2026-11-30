@@ -36,6 +36,7 @@ DEFAULT_SETTINGS = {
     "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite"),
     "grading_mode": "hybrid",  # hybrid | offline | ai_only
     "use_sqlite_sandbox": "true",
+    "ignore_table_names": "true",
     "passing_percentage": "60",
 }
 

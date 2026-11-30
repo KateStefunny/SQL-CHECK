@@ -284,6 +284,7 @@ Return strictly valid JSON:
         sets_questions: dict[str, list[Question]] | None = None,
         forced_set: str | None = None,
         include_grading: bool = True,
+        ignore_table_names: bool = True,
     ) -> dict[str, Any]:
         def _compact_q(q: Question) -> dict[str, Any]:
             d: dict[str, Any] = {
@@ -318,11 +319,17 @@ Return strictly valid JSON:
             '{"question_number":"DQL-1","extracted_sql":"exact handwritten SQL","source_pages":"Page 1"}'
         )
         if include_grading:
+            tbl_rule = (
+                "- IGNORE TABLE NAME DIFFERENCES (e.g., `tblemployees` vs `employees`, `tbl_customers` vs `customers`, or ANY different table name): award FULL points regardless of the table name as long as the SQL logic, clauses, columns/expressions, filter values, and syntax are valid and match the answer key. Never deduct points or mention an incorrect table name.\n"
+                if ignore_table_names
+                else "- Check table names against the answer key and deduct partial credit if the wrong table is queried.\n"
+            )
             grade_rules = (
                 "\nGRADING RULES (score each answered item fairly against its `key` and `pts`):\n"
                 "- Full points if semantically equivalent MySQL (ignore whitespace, case, valid alias/semicolon differences).\n"
-                "- Partial credit if command/table/columns are partly right; deduct for missing FROM/WHERE, wrong formula/function, invalid ORDER BY ... AND ..., or quoted column names.\n"
-                "- Give concise 1-sentence `feedback` explaining any deductions."
+                f"{tbl_rule}"
+                "- Partial credit if command/columns/clauses are partly right; deduct for missing FROM/WHERE, wrong formula/function, wrong filter/values, invalid ORDER BY ... AND ..., or quoted column names.\n"
+                "- Give concise 1-sentence `feedback` explaining any real logic or syntax deductions."
             )
             answer_schema = (
                 '{"question_number":"DQL-1","extracted_sql":"exact handwritten SQL","source_pages":"Page 1",'
@@ -350,7 +357,13 @@ Return compact JSON only:
         self,
         schema_description: str,
         items: list[dict[str, Any]],
+        ignore_table_names: bool = True,
     ) -> dict[str, Any]:
+        tbl_guideline = (
+            "- IGNORE TABLE NAME DIFFERENCES: Do NOT deduct any points for different table names (e.g., `tblemployees` vs `employees`, `tbl_customers` vs `customers`, or any table name). Award FULL points as long as the SQL logic, clauses, columns/expressions, filter values, and syntax are valid and match the answer key. Never penalize or complain about table names.\n"
+            if ignore_table_names
+            else "- Verify that the student references the right table name(s) from the schema/answer key.\n"
+        )
         prompt = f"""You are a fair, accurate MySQL professor grading a student's handwritten laboratory exam booklet.
 
 Database Schema:
@@ -358,7 +371,7 @@ Database Schema:
 
 Grading Guidelines:
 - Award FULL points if the student's MySQL query is semantically equivalent to the answer key (even with different valid aliases, `INNER JOIN` vs `JOIN`, `!=` vs `<>`, whitespace/casing differences, or minor harmless semicolon omission unless DDL/syntax is broken).
-- Award FAIR PARTIAL CREDIT proportional to the max points when the student gets the SQL command, table, columns, or partial clauses right but misses a condition, join, sorting, or has a minor syntax error.
+{tbl_guideline}- Award FAIR PARTIAL CREDIT proportional to the max points when the student gets the SQL command, columns, or partial clauses right but misses a condition, join, sorting, or has a minor syntax error.
 - Award 0 points if blank or completely wrong SQL command/logic.
 - Be slightly tolerant of obvious handwriting OCR artifacts (e.g. `O` vs `0` inside numbers, slight spacing in identifiers) while still grading actual MySQL errors accurately.
 - Provide concise, constructive 1-2 sentence feedback explaining what was right and what was deducted.
