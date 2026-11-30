@@ -1,0 +1,10 @@
+{
+  "name": "SQLCheck — MySQL Exam Booklet Grader",
+  "short_name": "SQLCheck",
+  "description": "Mobile-first web app for checking multi-page handwritten MySQL laboratory examination booklets.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F1F5F9",
+  "theme_color": "#1E3A8A",
+  "orientation": "portrait-primary"
+}
